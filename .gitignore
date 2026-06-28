@@ -148,3 +148,5 @@ x509.genkey
 
 !/.githubbuild/boot/
 out/
+drivers/kernelsu/
+KernelSU/

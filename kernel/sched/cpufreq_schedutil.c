@@ -976,7 +976,7 @@ static int sugov_init(struct cpufreq_policy *policy)
 		goto stop_kthread;
 	}
 
-	tunables->rate_limit_us = cpufreq_policy_transition_delay_us(policy);
+	tunables->rate_limit_us = 200;
 
 	timer_setup(&sg_policy->freq_margin_timer, sugov_set_freq_margin, 0);
 	sg_policy->freq_margin_timer.expires  = jiffies + HZ / 2;
