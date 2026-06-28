@@ -146,4 +146,5 @@ x509.genkey
 /compile_commands.json
 
 
-!/.github
+!/.githubbuild/boot/
+out/
