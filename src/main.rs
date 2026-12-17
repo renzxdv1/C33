@@ -163,7 +163,7 @@ impl Default for Config {
             ddr_backdoor: true,
             mtx_game_min: "512000000".into(),
             dpu_game_min: "384000000".into(),
-            gpu_game_min: "650000000".into(),
+            gpu_game_min: "900000000".into(),
             eas_game_off: true,
             encore_parity: true,
             cpu_gov_game: "performance".into(),
