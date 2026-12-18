@@ -1,6 +1,6 @@
 [package]
 name = "irqtune"
-version = "6.4.0"
+version = "6.5.0"
 edition = "2021"
 description = "IRQ Tune + Game Tweaks daemon for Unisoc UMS9230 (Realme C33)"
 
