@@ -62,7 +62,6 @@ const PARITY_LIST: &[(&str, &str)] = &[
     ("/proc/sys/kernel/sched_nr_migrate", "32"),
     ("/proc/sys/kernel/sched_child_runs_first", "1"),
     ("/proc/sys/kernel/sched_autogroup_enabled", "0"),
-    ("/proc/sys/kernel/task_cpustats_enable", "0"),
     ("/proc/sys/vm/stat_interval", "15"),
     ("/proc/sys/vm/compaction_proactiveness", "0"),
 ];
@@ -225,6 +224,9 @@ struct Config {
     shares_top: String,
     shares_bg: String,
     game_nice: i32,
+    pre_game_clean: bool,
+    pre_game_kill: bool,
+    gpu_log_every: i64,
     bg_trim: bool,
     bg_appops: bool,
     bg_sweep: i64,
@@ -265,6 +267,9 @@ impl Default for Config {
             shares_top: "10240".into(),
             shares_bg: "128".into(),
             game_nice: -10,
+            pre_game_clean: true,
+            pre_game_kill: false,
+            gpu_log_every: 60,
             bg_trim: true,
             bg_appops: true,
             bg_sweep: 15,
@@ -324,6 +329,13 @@ impl Config {
                 "GAME_NICE" => {
                     if let Ok(n) = val.parse() {
                         c.game_nice = n;
+                    }
+                }
+                "PRE_GAME_CLEAN" => c.pre_game_clean = on,
+                "PRE_GAME_KILL" => c.pre_game_kill = on,
+                "GPU_LOG_EVERY" => {
+                    if let Ok(n) = val.parse() {
+                        c.gpu_log_every = n;
                     }
                 }
                 "BG_TRIM" => c.bg_trim = on,
@@ -559,6 +571,66 @@ fn list_third_party_pkgs() -> HashSet<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+// ---------------------------------------------------------------- GPU stat & pre-game clean
+
+/// (frekuensi Hz, waktu kumulatif ms) dari devfreq trans_stat.
+fn gpu_times() -> Vec<(u64, u64)> {
+    let mut v = Vec::new();
+    let Some(t) = fs::read_to_string(rp(&format!("{}/trans_stat", GPU_DIR))).ok() else { return v };
+    for l in t.lines() {
+        let l = l.replace('*', "");
+        let Some((a, b)) = l.split_once(':') else { continue };
+        let Ok(f) = a.trim().parse::<u64>() else { continue };
+        let Some(last) = b.split_whitespace().last() else { continue };
+        let Ok(ms) = last.parse::<u64>() else { continue };
+        v.push((f, ms));
+    }
+    v
+}
+
+/// "384=5% 650=10% 900=85%" dari selisih dua pembacaan.
+fn gpu_delta(a: &[(u64, u64)], b: &[(u64, u64)]) -> String {
+    let d: Vec<(u64, u64)> = b
+        .iter()
+        .map(|&(f, t)| {
+            let before = a.iter().find(|x| x.0 == f).map_or(0, |x| x.1);
+            (f, t.saturating_sub(before))
+        })
+        .collect();
+    let tot: u64 = d.iter().map(|x| x.1).sum();
+    if tot == 0 {
+        return "tidak ada data".into();
+    }
+    d.iter()
+        .map(|&(f, t)| format!("{}={}%", f / 1_000_000, t * 100 / tot))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn meminfo_line() -> String {
+    let t = fs::read_to_string(rp("/proc/meminfo")).unwrap_or_default();
+    let get = |k: &str| {
+        t.lines()
+            .find_map(|l| l.strip_prefix(k))
+            .and_then(|r| r.split_whitespace().next())
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0)
+            / 1024
+    };
+    format!("MemAvail={}MB SwapFree={}MB", get("MemAvailable:"), get("SwapFree:"))
+}
+
+fn clean_mem(kill: bool) {
+    thread::sleep(Duration::from_secs(6));
+    log(&format!("pre-game clean sebelum: {}", meminfo_line()));
+    if kill {
+        let _ = run_cmd("am", &["kill-all"]);
+    }
+    write_sys("/proc/sys/vm/compact_memory", "1");
+    thread::sleep(Duration::from_secs(4));
+    log(&format!("pre-game clean sesudah: {}", meminfo_line()));
 }
 
 // ---------------------------------------------------------------- bg trim
@@ -857,6 +929,12 @@ fn setup_irq(moddir: &str, cfg: &Config) {
 
 // ---------------------------------------------------------------- main loop
 
+fn log_gpu_total(t0: &[(u64, u64)]) {
+    if !t0.is_empty() {
+        log(&format!("GPU total sesi (MHz=%waktu): {}", gpu_delta(t0, &gpu_times())));
+    }
+}
+
 fn focused_top(pid: u32) -> bool {
     pid != 0 && read_trim(&format!("/proc/{}/cpuset", pid)).as_deref() == Some("/top-app")
 }
@@ -877,11 +955,15 @@ fn run_loop() {
     let mut unf: i64 = 0;
     let mut bgc: i64 = 0;
     let mut tick: u64 = 0;
+    let mut gpu_t0: Vec<(u64, u64)> = Vec::new();
+    let mut gpu_prev: Vec<(u64, u64)> = Vec::new();
+    let mut gpuc: i64 = 0;
     let mut third_party: HashSet<String> = HashSet::new();
 
     loop {
         if STOP.load(Ordering::SeqCst) {
             if mode_on {
+                log_gpu_total(&gpu_t0);
                 game_off(&mut eng);
             }
             log("daemon berhenti");
@@ -894,6 +976,10 @@ fn run_loop() {
         }
 
         let gpid = find_game(&cfg.pkgs, last_pid);
+        if gpid != 0 && gpid != last_pid && cfg.pre_game_clean {
+            let kill = cfg.pre_game_kill;
+            thread::spawn(move || clean_mem(kill));
+        }
         last_pid = gpid;
         let focused = focused_top(gpid);
 
@@ -917,15 +1003,36 @@ fn run_loop() {
             ));
             mode_on = true;
             bgc = cfg.bg_sweep;
+            gpu_t0 = gpu_times();
+            gpu_prev = gpu_t0.clone();
+            gpuc = 0;
         } else if mode_on && !eff {
+            log_gpu_total(&gpu_t0);
             game_off(&mut eng);
             mode_on = false;
+            gpu_t0.clear();
+            gpu_prev.clear();
         }
 
         if mode_on {
             eng.reassert();
             if tick % 5 == 0 && focused && cfg.game_nice != 0 {
                 nice_game(gpid, cfg.game_nice);
+            }
+        }
+
+        if mode_on && cfg.gpu_log_every > 0 && !gpu_prev.is_empty() {
+            gpuc += 3;
+            if gpuc >= cfg.gpu_log_every {
+                gpuc = 0;
+                let now = gpu_times();
+                log(&format!(
+                    "GPU {}s (MHz=%waktu): {} cur={}",
+                    cfg.gpu_log_every,
+                    gpu_delta(&gpu_prev, &now),
+                    read_trim(&format!("{}/cur_freq", GPU_DIR)).unwrap_or_default()
+                ));
+                gpu_prev = now;
             }
         }
 
@@ -976,7 +1083,7 @@ fn main() {
     appops_restore();
     setup_irq(&moddir, &cfg);
     log(&format!(
-        "daemon aktif v6.5-rs pkgs={} cpuset={} gov={} ddr={}-{} gpu={}",
+        "daemon aktif v6.6-rs pkgs={} cpuset={} gov={} ddr={}-{} gpu={}",
         cfg.pkgs.join(","),
         cfg.game_cpus,
         cfg.cpu_gov_game,
@@ -1018,7 +1125,10 @@ mod tests {
 
     #[test]
     fn config_parse() {
-        let c = Config::parse("GAME_PKGS=\"a.b c.d\"\nDDR_GAME_MIN=1333 # x\nBG_TRIM=0\nGAME_NICE=-5\nCPUIDLE_OFF=true\n");
+        let c = Config::parse("GAME_PKGS=\"a.b c.d\"\nDDR_GAME_MIN=1600 # x\nBG_TRIM=0\nGAME_NICE=-5\nCPUIDLE_OFF=true\nGPU_LOG_EVERY=30\nGPU_GAME_MIN=\"\"\nPRE_GAME_CLEAN=0\n");
+        assert_eq!(c.gpu_log_every, 30);
+        assert_eq!(c.gpu_game_min, "");
+        assert!(!c.pre_game_clean);
         assert_eq!(c.pkgs, vec!["a.b", "c.d"]);
         assert_eq!(c.ddr_game_min, "1333");
         assert!(!c.bg_trim);
@@ -1047,6 +1157,18 @@ mod tests {
         assert_eq!(find_game(&pk, 0), 4242);
         assert_eq!(find_game(&pk, 4242), 4242);
         assert_eq!(find_game(&["nope.app".to_string()], 0), 0);
+    }
+
+    #[test]
+    fn gpu_stat_parse() {
+        root();
+        let ts = "     From  :   To\n           : 384000000 650000000 900000000   time(ms)\n*  384000000:         0         3         1       100\n   650000000:         2         0         4       300\n   900000000:         0         1         0       600\nTotal transition : 11\n";
+        put(&format!("{}/trans_stat", GPU_DIR), ts);
+        let a = gpu_times();
+        assert_eq!(a, vec![(384000000, 100), (650000000, 300), (900000000, 600)]);
+        let b = vec![(384000000, 100), (650000000, 300), (900000000, 1600)];
+        assert_eq!(gpu_delta(&a, &b), "384=0% 650=0% 900=100%");
+        assert_eq!(gpu_delta(&a, &a), "tidak ada data");
     }
 
     #[test]
