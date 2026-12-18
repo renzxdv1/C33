@@ -1125,7 +1125,7 @@ mod tests {
 
     #[test]
     fn config_parse() {
-        let c = Config::parse("GAME_PKGS=\"a.b c.d\"\nDDR_GAME_MIN=1600 # x\nBG_TRIM=0\nGAME_NICE=-5\nCPUIDLE_OFF=true\nGPU_LOG_EVERY=30\nGPU_GAME_MIN=\"\"\nPRE_GAME_CLEAN=0\n");
+        let c = Config::parse("GAME_PKGS=\"a.b c.d\"\nDDR_GAME_MIN=1333 # x\nBG_TRIM=0\nGAME_NICE=-5\nCPUIDLE_OFF=true\nGPU_LOG_EVERY=30\nGPU_GAME_MIN=\"\"\nPRE_GAME_CLEAN=0\n");
         assert_eq!(c.gpu_log_every, 30);
         assert_eq!(c.gpu_game_min, "");
         assert!(!c.pre_game_clean);
