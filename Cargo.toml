@@ -1,8 +1,8 @@
 [package]
 name = "irqtune"
-version = "6.5.0"
+version = "6.6.0"
 edition = "2021"
-description = "IRQ Tune + Game Tweaks daemon for Unisoc UMS9230 (Realme C33)"
+description = "IRQ Tune + Game Tweaks"
 
 [profile.release]
 opt-level = "z"
