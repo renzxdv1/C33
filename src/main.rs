@@ -4,17 +4,21 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
 use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const LOG_PATH: &str = "/data/local/tmp/irqtune.log";
 const OVR_PATH: &str = "/data/local/tmp/irqtune.conf";
 const APPOPS_PATH: &str = "/data/local/tmp/irqtune.appops";
+const STATE_PATH: &str = "/data/local/tmp/irqtune.state";
+const LOG_MAX: u64 = 256 * 1024;
 const UNIBER_TARGET: &str = "/vendor/etc/uniber.conf";
 const INTERRUPTS_PATH: &str = "/proc/interrupts";
 
 const CPUCTL: &str = "/dev/cpuctl/top-app";
+const CPUCTL_BG: &str = "/dev/cpuctl/background";
 const CPUSET_TOP: &str = "/dev/cpuset/top-app/cpus";
 const DDR_MIN: &str = "/sys/class/devfreq/scene-frequency/min_freq";
 const DDR_MAX: &str = "/sys/class/devfreq/scene-frequency/max_freq";
@@ -29,43 +33,28 @@ const VM_SWAP: &str = "/proc/sys/vm/swappiness";
 const VM_VFS: &str = "/proc/sys/vm/vfs_cache_pressure";
 const TP_DIR: &str = "/proc/touchpanel";
 
-const GAME_PKGS: &[&str] = &[
-    "com.pubg.krmobile",
-    "com.tencent.ig",
-    "com.pubg.imobile",
-    "com.vng.pubgmobile",
-    "com.rekoo.pubgm",
-];
+const DEFAULT_PKGS: &str = "com.tencent.igfit com.pubg.krmobile com.tencent.ig \
+com.pubg.imobile com.vng.pubgmobile com.rekoo.pubgm";
 
+// app yang tidak pernah di-stop / dibiarkan hidup oleh bg_trim
 const BG_ALLOW: &[&str] = &["whatsapp", "instagram", "telegram", "nekogram", "kotatogram"];
 const BG_PROTECT: &[&str] = &[
-    "termux",
-    "kernelsu",
-    "ksu",
-    "magisk",
-    "apatch",
-    "lsposed",
-    "zygisk",
-    "hma",
-    "encore",
-    "gamelog",
-    "irqtune",
-    "webui",
-    "inputmethod",
-    "keyboard",
-    "launcher",
+    "termux", "kernelsu", "ksu", "magisk", "apatch", "lsposed", "zygisk", "hma", "encore",
+    "gamelog", "irqtune", "webui", "inputmethod", "keyboard", "launcher",
 ];
+// app sistem/Google yang ikut di-stop (nama paket yang benar)
 const BG_KILL_SYS: &[&str] = &[
     "com.google.android.googlequicksearchbox",
     "com.android.vending",
     "com.android.chrome",
-    "com.android.apps.photos",
-    "com.android.apps.maps",
+    "com.google.android.apps.photos",
+    "com.google.android.apps.maps",
     "com.google.android.youtube",
     "com.google.android.apps.youtube.music",
     "com.google.android.apps.messaging",
 ];
 
+// sysctl scheduler/vm ala Encore, hanya aktif selama game
 const PARITY_LIST: &[(&str, &str)] = &[
     ("/proc/sys/kernel/sched_wakeup_granularity_ns", "1500000"),
     ("/proc/sys/kernel/sched_min_granularity_ns", "1000000"),
@@ -73,269 +62,85 @@ const PARITY_LIST: &[(&str, &str)] = &[
     ("/proc/sys/kernel/sched_nr_migrate", "32"),
     ("/proc/sys/kernel/sched_child_runs_first", "1"),
     ("/proc/sys/kernel/sched_autogroup_enabled", "0"),
+    ("/proc/sys/kernel/task_cpustats_enable", "0"),
     ("/proc/sys/vm/stat_interval", "15"),
     ("/proc/sys/vm/compaction_proactiveness", "0"),
 ];
 
-const SF_HWUI_PROPS: &[(&str, &str)] = &[
-    ("debug.sf.disable_backpressure", "1"),
-    ("debug.sf.predict_hwc_composition_strategy", "1"),
-    ("debug.sf.max_frame_latency", "2"),
-    ("debug.sf.disable_hwc_vds", "1"),
-    ("debug.sf.luma_sampling", "0"),
-    ("debug.sf.enable_transaction_tracing", "false"),
-    ("debug.sf.enable_layer_caching", "false"),
-    ("debug.choreographer.low_latency", "1"),
-    ("debug.choreographer.zero_jitter", "1"),
-    ("debug.hwui.skia_tracing_enabled", "false"),
-    ("debug.hwui.skia_use_perfetto_track_events", "false"),
-    ("debug.hwui.skip_eglmanager_telemetry", "true"),
-    ("debug.hwui.profile", "false"),
-    ("debug.hwui.overdraw", "false"),
-    ("debug.hwui.show_dirty_regions", "false"),
-    ("debug.hwui.skip_empty_damage", "true"),
-    ("debug.hwui.use_buffer_age", "true"),
-    ("debug.hwui.use_partial_updates", "true"),
-];
 
-#[derive(Clone)]
-struct Config {
-    gpu_cpu: String,
-    ufs_cpu: String,
-    wifi_cpu: String,
-    irq_pin: bool,
-    uclamp_min: String,
-    uclamp_lat: String,
-    game_cpuset: bool,
-    game_cpus: String,
-    normal_cpus: String,
-    vm_tweaks: bool,
-    pre_game_clean: bool,
-    pre_game_kill: bool,
-    sys_renice: bool,
-    ui_trace_off: bool,
-    quiet_printk: bool,
-    ddr_game_min: String,
-    ddr_game_max: String,
-    ddr_backdoor: bool,
-    mtx_game_min: String,
-    dpu_game_min: String,
-    gpu_game_min: String,
-    eas_game_off: bool,
-    encore_parity: bool,
-    cpu_gov_game: String,
-    cpuidle_off: bool,
-    ufs_sched_game: String,
-    ufs_ra_game: String,
-    vm_game_swap: String,
-    vm_game_vfs: String,
-    shares_top: String,
-    shares_bg: String,
-    bg_trim: bool,
-    bg_appops: bool,
-    bg_sweep: u64,
-    bg_hold: i64,
-    focus_grace: u64,
-    tp_game: bool,
-    tp_nolimit: bool,
+extern "C" {
+    fn signal(signum: i32, handler: usize) -> usize;
+    fn setpriority(which: i32, who: u32, prio: i32) -> i32;
 }
 
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            gpu_cpu: "6".into(),
-            ufs_cpu: "3".into(),
-            wifi_cpu: "2".into(),
-            irq_pin: true,
-            uclamp_min: "80".into(),
-            uclamp_lat: "1".into(),
-            game_cpuset: true,
-            game_cpus: "1-7".into(),
-            normal_cpus: "0-7".into(),
-            vm_tweaks: true,
-            pre_game_clean: true,
-            pre_game_kill: false,
-            sys_renice: false,
-            ui_trace_off: false,
-            quiet_printk: true,
-            ddr_game_min: "1600".into(),
-            ddr_game_max: "1600".into(),
-            ddr_backdoor: true,
-            mtx_game_min: "512000000".into(),
-            dpu_game_min: "384000000".into(),
-            gpu_game_min: "900000000".into(),
-            eas_game_off: true,
-            encore_parity: true,
-            cpu_gov_game: "performance".into(),
-            cpuidle_off: true,
-            ufs_sched_game: "none".into(),
-            ufs_ra_game: "256".into(),
-            vm_game_swap: "10".into(),
-            vm_game_vfs: "50".into(),
-            shares_top: "10240".into(),
-            shares_bg: "128".into(),
-            bg_trim: true,
-            bg_appops: true,
-            bg_sweep: 15,
-            bg_hold: 60,
-            focus_grace: 30,
-            tp_game: true,
-            tp_nolimit: true,
-        }
+static STOP: AtomicBool = AtomicBool::new(false);
+static TZ_OFF: AtomicI64 = AtomicI64::new(0);
+static LOG_LOCK: Mutex<()> = Mutex::new(());
+static ROOT: OnceLock<String> = OnceLock::new();
+
+extern "C" fn on_term(_sig: i32) {
+    STOP.store(true, Ordering::SeqCst);
+}
+
+fn install_signals() {
+    let h: extern "C" fn(i32) = on_term;
+    unsafe {
+        signal(15, h as usize);
+        signal(2, h as usize);
+        signal(1, 1); // SIGHUP diabaikan
     }
 }
 
-impl Config {
-    fn load() -> Self {
-        let mut cfg = Self::default();
-        if let Ok(content) = fs::read_to_string(OVR_PATH) {
-            for raw in content.lines() {
-                let line = raw.split('#').next().unwrap_or("").trim();
-                let Some((k, v)) = line.split_once('=') else {
-                    continue;
-                };
-                let key = k.trim();
-                let val = v.trim().trim_matches('"').trim_matches('\'');
-                match key {
-                    "GPU_CPU" => cfg.gpu_cpu = val.into(),
-                    "UFS_CPU" => cfg.ufs_cpu = val.into(),
-                    "WIFI_CPU" => cfg.wifi_cpu = val.into(),
-                    "IRQ_PIN" => cfg.irq_pin = val == "1",
-                    "UCLAMP_MIN" => cfg.uclamp_min = val.into(),
-                    "UCLAMP_LAT" => cfg.uclamp_lat = val.into(),
-                    "GAME_CPUSET" => cfg.game_cpuset = val == "1",
-                    "GAME_CPUS" => cfg.game_cpus = val.into(),
-                    "NORMAL_CPUS" => cfg.normal_cpus = val.into(),
-                    "VM_TWEAKS" => cfg.vm_tweaks = val == "1",
-                    "PRE_GAME_CLEAN" => cfg.pre_game_clean = val == "1",
-                    "PRE_GAME_KILL" => cfg.pre_game_kill = val == "1",
-                    "SYS_RENICE" => cfg.sys_renice = val == "1",
-                    "UI_TRACE_OFF" => cfg.ui_trace_off = val == "1",
-                    "QUIET_PRINTK" => cfg.quiet_printk = val == "1",
-                    "DDR_GAME_MIN" => cfg.ddr_game_min = val.into(),
-                    "DDR_GAME_MAX" => cfg.ddr_game_max = val.into(),
-                    "DDR_BACKDOOR" => cfg.ddr_backdoor = val == "1",
-                    "MTX_GAME_MIN" => cfg.mtx_game_min = val.into(),
-                    "DPU_GAME_MIN" => cfg.dpu_game_min = val.into(),
-                    "GPU_GAME_MIN" => cfg.gpu_game_min = val.into(),
-                    "EAS_GAME_OFF" => cfg.eas_game_off = val == "1",
-                    "ENCORE_PARITY" => cfg.encore_parity = val == "1",
-                    "CPU_GOV_GAME" => cfg.cpu_gov_game = val.into(),
-                    "CPUIDLE_OFF" => cfg.cpuidle_off = val == "1",
-                    "UFS_SCHED_GAME" => cfg.ufs_sched_game = val.into(),
-                    "UFS_RA_GAME" => cfg.ufs_ra_game = val.into(),
-                    "VM_GAME_SWAP" => cfg.vm_game_swap = val.into(),
-                    "VM_GAME_VFS" => cfg.vm_game_vfs = val.into(),
-                    "SHARES_TOP" => cfg.shares_top = val.into(),
-                    "SHARES_BG" => cfg.shares_bg = val.into(),
-                    "BG_TRIM" => cfg.bg_trim = val == "1",
-                    "BG_APPOPS" => cfg.bg_appops = val == "1",
-                    "BG_SWEEP" => {
-                        if let Ok(n) = val.parse() {
-                            cfg.bg_sweep = n;
-                        }
-                    }
-                    "BG_HOLD" => {
-                        if let Ok(n) = val.parse() {
-                            cfg.bg_hold = n;
-                        }
-                    }
-                    "FOCUS_GRACE" => {
-                        if let Ok(n) = val.parse() {
-                            cfg.focus_grace = n;
-                        }
-                    }
-                    "TP_GAME" => cfg.tp_game = val == "1",
-                    "TP_NOLIMIT" => cfg.tp_nolimit = val == "1",
-                    _ => {}
-                }
-            }
-        }
-        cfg
-    }
+// ---------------------------------------------------------------- util dasar
+
+/// Prefix root palsu (env IRQTUNE_ROOT) supaya logika bisa dites di host.
+fn rp(p: &str) -> String {
+    let r = ROOT.get_or_init(|| env::var("IRQTUNE_ROOT").unwrap_or_default());
+    format!("{}{}", r, p)
 }
 
-#[derive(Default)]
-struct SavedState {
-    values: BTreeMap<String, String>,
-    active_brackets: BTreeMap<String, String>,
-}
-
-impl SavedState {
-    fn save_and_write(&mut self, path: &str, new_val: &str) -> bool {
-        if !Path::new(path).exists() {
-            return false;
-        }
-        if !self.values.contains_key(path) {
-            if let Some(cur) = read_trim(path) {
-                self.values.insert(path.to_string(), cur);
-            }
-        }
-        write_sys(path, new_val)
-    }
-
-    fn save_bracket_and_write(&mut self, path: &str, new_val: &str) -> bool {
-        if !Path::new(path).exists() {
-            return false;
-        }
-        if !self.active_brackets.contains_key(path) {
-            if let Some(cur) = read_active_bracket(path) {
-                self.active_brackets.insert(path.to_string(), cur);
-            }
-        }
-        write_sys(path, new_val)
-    }
-
-    fn restore_all(&mut self) {
-        // Restore DDR force before min/max so governor accepts original bounds cleanly.
-        if let Some(v) = self.values.remove(DDR_FORCE) {
-            write_sys(DDR_FORCE, &v);
-        }
-        if let Some(v) = self.values.remove(DDR_BACKDOOR) {
-            write_sys(DDR_BACKDOOR, &v);
-        }
-        for (k, v) in std::mem::take(&mut self.values) {
-            write_sys(&k, &v);
-        }
-        for (k, v) in std::mem::take(&mut self.active_brackets) {
-            write_sys(&k, &v);
-        }
-    }
-}
-
-fn log_msg(logger: &Arc<Mutex<()>>, msg: &str) {
-    let _guard = logger.lock().unwrap_or_else(|e| e.into_inner());
-    let secs = SystemTime::now()
+fn now_secs() -> i64 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() % 86400)
-        .unwrap_or(0);
-    let h = secs / 3600;
-    let m = (secs % 3600) / 60;
-    let s = secs % 60;
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(LOG_PATH) {
-        let _ = writeln!(f, "{:02}:{:02}:{:02} {}", h, m, s, msg);
-    }
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
-fn read_trim(path: &str) -> Option<String> {
-    fs::read_to_string(path).ok().map(|s| s.trim().to_string())
-}
-
-fn write_sys(path: &str, value: &str) -> bool {
-    if !Path::new(path).exists() {
-        return false;
-    }
-    fs::write(path, value).is_ok()
-}
-
-fn read_active_bracket(path: &str) -> Option<String> {
-    let text = fs::read_to_string(path).ok()?;
-    for tok in text.split_whitespace() {
-        if let Some(inner) = tok.strip_prefix('[').and_then(|t| t.strip_suffix(']')) {
-            return Some(inner.to_string());
+fn init_tz() {
+    if let Ok(o) = Command::new("date").arg("+%z").output() {
+        let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+        if s.len() == 5 {
+            let sign = if s.starts_with('-') { -1 } else { 1 };
+            let h: i64 = s[1..3].parse().unwrap_or(0);
+            let m: i64 = s[3..5].parse().unwrap_or(0);
+            TZ_OFF.store(sign * (h * 3600 + m * 60), Ordering::SeqCst);
         }
     }
-    None
+}
+
+fn log(msg: &str) {
+    let _g = LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let path = rp(LOG_PATH);
+    if fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > LOG_MAX {
+        let _ = fs::write(&path, "");
+    }
+    let t = (now_secs() + TZ_OFF.load(Ordering::SeqCst)).rem_euclid(86400);
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(f, "{:02}:{:02}:{:02} {}", t / 3600, (t % 3600) / 60, t % 60, msg);
+    }
+}
+
+fn read_trim(p: &str) -> Option<String> {
+    fs::read_to_string(rp(p)).ok().map(|s| s.trim().to_string())
+}
+
+fn exists(p: &str) -> bool {
+    Path::new(&rp(p)).exists()
+}
+
+fn write_sys(p: &str, v: &str) -> bool {
+    let full = rp(p);
+    Path::new(&full).exists() && fs::write(&full, v).is_ok()
 }
 
 fn run_cmd(prog: &str, args: &[&str]) -> bool {
@@ -355,151 +160,391 @@ fn get_prop(name: &str) -> String {
         .unwrap_or_default()
 }
 
-fn set_prop(name: &str, value: &str) {
-    let _ = run_cmd("setprop", &[name, value]);
+fn active_bracket(raw: &str) -> Option<String> {
+    raw.split_whitespace()
+        .find_map(|t| t.strip_prefix('[').and_then(|x| x.strip_suffix(']')))
+        .map(|s| s.to_string())
 }
 
-fn pids_of(name: &str) -> Vec<u32> {
-    let out = Command::new("pidof").arg(name).output();
-    match out {
-        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
-            .split_whitespace()
-            .filter_map(|p| p.parse::<u32>().ok())
-            .collect(),
-        _ => Vec::new(),
+/// Nilai "efektif" sebuah node: token aktif kalau formatnya `a [b] c`,
+/// token terakhir untuk node touchpanel, selain itu isi apa adanya.
+fn snapshot(p: &str) -> Option<String> {
+    let raw = read_trim(p)?;
+    if let Some(b) = active_bracket(&raw) {
+        return Some(b);
+    }
+    if p.starts_with(TP_DIR) {
+        return raw.split_whitespace().last().map(|s| s.to_string());
+    }
+    Some(raw)
+}
+
+fn val_eq(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    match (a.parse::<f64>(), b.parse::<f64>()) {
+        (Ok(x), Ok(y)) => (x - y).abs() < 1e-9,
+        _ => false,
     }
 }
 
-fn renice(pid: u32, prio: i32) {
-    let _ = run_cmd("renice", &["-n", &prio.to_string(), "-p", &pid.to_string()]);
+fn matches(p: &str, want: &str) -> bool {
+    snapshot(p).map_or(false, |s| val_eq(&s, want))
 }
 
-fn meminfo_summary() -> String {
-    let text = fs::read_to_string("/proc/meminfo").unwrap_or_default();
-    let mut mem_avail = 0u64;
-    let mut swap_free = 0u64;
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("MemAvailable:") {
-            mem_avail = rest.split_whitespace().next().and_then(|v| v.parse().ok()).unwrap_or(0) / 1024;
-        } else if let Some(rest) = line.strip_prefix("SwapFree:") {
-            swap_free = rest.split_whitespace().next().and_then(|v| v.parse().ok()).unwrap_or(0) / 1024;
+// ---------------------------------------------------------------- config
+
+#[derive(Clone)]
+struct Config {
+    pkgs: Vec<String>,
+    gpu_cpu: String,
+    ufs_cpu: String,
+    wifi_cpu: String,
+    irq_pin: bool,
+    uclamp_min: String,
+    uclamp_lat: String,
+    game_cpuset: bool,
+    game_cpus: String,
+    vm_tweaks: bool,
+    quiet_printk: bool,
+    ddr_game_min: String,
+    ddr_game_max: String,
+    ddr_backdoor: bool,
+    mtx_game_min: String,
+    dpu_game_min: String,
+    gpu_game_min: String,
+    eas_game_off: bool,
+    encore_parity: bool,
+    cpu_gov_game: String,
+    cpuidle_off: bool,
+    ufs_sched_game: String,
+    ufs_ra_game: String,
+    vm_game_swap: String,
+    vm_game_vfs: String,
+    shares_top: String,
+    shares_bg: String,
+    game_nice: i32,
+    bg_trim: bool,
+    bg_appops: bool,
+    bg_sweep: i64,
+    bg_hold: i64,
+    focus_grace: i64,
+    tp_game: bool,
+    tp_nolimit: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            pkgs: DEFAULT_PKGS.split_whitespace().map(String::from).collect(),
+            gpu_cpu: "6".into(),
+            ufs_cpu: "3".into(),
+            wifi_cpu: "2".into(),
+            irq_pin: true,
+            uclamp_min: "80".into(),
+            uclamp_lat: "1".into(),
+            game_cpuset: true,
+            game_cpus: "1-7".into(),
+            vm_tweaks: true,
+            quiet_printk: true,
+            ddr_game_min: "1600".into(),
+            ddr_game_max: "1600".into(),
+            ddr_backdoor: true,
+            mtx_game_min: "512000000".into(),
+            dpu_game_min: "384000000".into(),
+            gpu_game_min: "900000000".into(),
+            eas_game_off: true,
+            encore_parity: true,
+            cpu_gov_game: "performance".into(),
+            cpuidle_off: true,
+            ufs_sched_game: "none".into(),
+            ufs_ra_game: "256".into(),
+            vm_game_swap: "10".into(),
+            vm_game_vfs: "50".into(),
+            shares_top: "10240".into(),
+            shares_bg: "128".into(),
+            game_nice: -10,
+            bg_trim: true,
+            bg_appops: true,
+            bg_sweep: 15,
+            bg_hold: 60,
+            focus_grace: 30,
+            tp_game: true,
+            tp_nolimit: true,
         }
     }
-    format!("MemAvail={}MB SwapFree={}MB", mem_avail, swap_free)
 }
 
-fn apply_boot_tweaks(cfg: &Config, log: &Arc<Mutex<()>>) {
-    if Path::new(CPUCTL).is_dir() {
-        write_sys(&format!("{}/cpu.uclamp.min", CPUCTL), &cfg.uclamp_min);
-        write_sys(&format!("{}/cpu.uclamp.latency_sensitive", CPUCTL), &cfg.uclamp_lat);
-        log_msg(
-            log,
-            &format!(
-                "uclamp top-app min={} lat={}",
-                read_trim(&format!("{}/cpu.uclamp.min", CPUCTL)).unwrap_or_default(),
-                read_trim(&format!("{}/cpu.uclamp.latency_sensitive", CPUCTL)).unwrap_or_default()
-            ),
-        );
+impl Config {
+    fn load() -> Self {
+        Self::parse(&fs::read_to_string(rp(OVR_PATH)).unwrap_or_default())
     }
 
-    if cfg.vm_tweaks {
-        write_sys("/proc/sys/vm/page-cluster", "0");
+    fn parse(content: &str) -> Self {
+        let mut c = Self::default();
+        for raw in content.lines() {
+            let line = raw.split('#').next().unwrap_or("").trim();
+            let Some((k, v)) = line.split_once('=') else { continue };
+            let val = v.trim().trim_matches('"').trim_matches('\'').trim();
+            let on = matches!(val, "1" | "true" | "yes" | "on");
+            match k.trim() {
+                "GAME_PKGS" => {
+                    let l: Vec<String> = val.split_whitespace().map(String::from).collect();
+                    if !l.is_empty() {
+                        c.pkgs = l;
+                    }
+                }
+                "GPU_CPU" => c.gpu_cpu = val.into(),
+                "UFS_CPU" => c.ufs_cpu = val.into(),
+                "WIFI_CPU" => c.wifi_cpu = val.into(),
+                "IRQ_PIN" => c.irq_pin = on,
+                "UCLAMP_MIN" => c.uclamp_min = val.into(),
+                "UCLAMP_LAT" => c.uclamp_lat = val.into(),
+                "GAME_CPUSET" => c.game_cpuset = on,
+                "GAME_CPUS" => c.game_cpus = val.into(),
+                "VM_TWEAKS" => c.vm_tweaks = on,
+                "QUIET_PRINTK" => c.quiet_printk = on,
+                "DDR_GAME_MIN" => c.ddr_game_min = val.into(),
+                "DDR_GAME_MAX" => c.ddr_game_max = val.into(),
+                "DDR_BACKDOOR" => c.ddr_backdoor = on,
+                "MTX_GAME_MIN" => c.mtx_game_min = val.into(),
+                "DPU_GAME_MIN" => c.dpu_game_min = val.into(),
+                "GPU_GAME_MIN" => c.gpu_game_min = val.into(),
+                "EAS_GAME_OFF" => c.eas_game_off = on,
+                "ENCORE_PARITY" => c.encore_parity = on,
+                "CPU_GOV_GAME" => c.cpu_gov_game = val.into(),
+                "CPUIDLE_OFF" => c.cpuidle_off = on,
+                "UFS_SCHED_GAME" => c.ufs_sched_game = val.into(),
+                "UFS_RA_GAME" => c.ufs_ra_game = val.into(),
+                "VM_GAME_SWAP" => c.vm_game_swap = val.into(),
+                "VM_GAME_VFS" => c.vm_game_vfs = val.into(),
+                "SHARES_TOP" => c.shares_top = val.into(),
+                "SHARES_BG" => c.shares_bg = val.into(),
+                "GAME_NICE" => {
+                    if let Ok(n) = val.parse() {
+                        c.game_nice = n;
+                    }
+                }
+                "BG_TRIM" => c.bg_trim = on,
+                "BG_APPOPS" => c.bg_appops = on,
+                "BG_SWEEP" => {
+                    if let Ok(n) = val.parse() {
+                        c.bg_sweep = n;
+                    }
+                }
+                "BG_HOLD" => {
+                    if let Ok(n) = val.parse() {
+                        c.bg_hold = n;
+                    }
+                }
+                "FOCUS_GRACE" => {
+                    if let Ok(n) = val.parse() {
+                        c.focus_grace = n;
+                    }
+                }
+                "TP_GAME" => c.tp_game = on,
+                "TP_NOLIMIT" => c.tp_nolimit = on,
+                _ => {}
+            }
+        }
+        c
     }
-    if cfg.quiet_printk {
-        if let Ok(cmdline) = fs::read_to_string("/proc/cmdline") {
-            if cmdline.contains("console=") {
-                write_sys("/proc/sys/kernel/printk", "1 4 1 7");
+}
+
+// ---------------------------------------------------------------- engine
+
+/// Menyimpan nilai asli tiap node sebelum ditimpa, memeriksa hasil tulis,
+/// menulis ulang kalau ditimpa pihak lain (HAL/modul), dan memulihkan semuanya.
+#[derive(Default)]
+struct Engine {
+    orig: BTreeMap<String, String>,
+    // path -> (nilai yang ditulis, nilai yang diharapkan saat dibaca balik)
+    want: BTreeMap<String, (String, String)>,
+    drift_logged: u32,
+}
+
+impl Engine {
+    fn apply(&mut self, p: &str, v: &str) -> bool {
+        if v.is_empty() || !exists(p) {
+            return false;
+        }
+        if !self.orig.contains_key(p) {
+            if let Some(o) = snapshot(p) {
+                self.orig.insert(p.to_string(), o);
+            }
+        }
+        let wrote = write_sys(p, v);
+        match snapshot(p) {
+            Some(rb) if val_eq(&rb, v) => {
+                self.want.insert(p.to_string(), (v.to_string(), rb));
+                true
+            }
+            Some(rb) if self.orig.get(p).map_or(true, |o| !val_eq(o, &rb)) => {
+                // kernel menormalkan nilainya (mis. satuan lain), anggap berhasil
+                self.want.insert(p.to_string(), (v.to_string(), rb));
+                true
+            }
+            _ => {
+                if !wrote || self.orig.contains_key(p) {
+                    log(&format!("ditolak: {} <- {}", p, v));
+                }
+                self.want.remove(p);
+                false
             }
         }
     }
 
-    for tf in [
-        "/sys/kernel/debug/tracing/tracing_on",
-        "/sys/kernel/tracing/tracing_on",
-    ] {
-        write_sys(tf, "0");
+    fn persist(&self) {
+        let path = rp(STATE_PATH);
+        if self.orig.is_empty() {
+            let _ = fs::remove_file(&path);
+            return;
+        }
+        let body: String = self
+            .orig
+            .iter()
+            .map(|(k, v)| format!("{}\t{}\n", k, v))
+            .collect();
+        let _ = fs::write(&path, body);
     }
-    write_sys("/sys/kernel/rcu_normal", "0");
-    write_sys("/sys/kernel/rcu_expedited", "1");
-    write_sys("/sys/module/workqueue/parameters/power_efficient", "0");
-    write_sys("/proc/sys/kernel/sched_schedstats", "0");
-    write_sys("/proc/sys/kernel/printk_devkmsg", "off");
 
-    write_sys("/proc/sys/net/core/netdev_max_backlog", "8192");
-    write_sys("/proc/sys/net/core/somaxconn", "2048");
-    write_sys("/proc/sys/net/ipv4/tcp_tw_reuse", "1");
-    write_sys("/proc/sys/net/ipv4/tcp_fin_timeout", "15");
-    write_sys("/proc/sys/net/ipv4/tcp_low_latency", "1");
-
-    for proc_name in ["surfaceflinger", "inputflinger"] {
-        for pid in pids_of(proc_name) {
-            renice(pid, -18);
-            let _ = run_cmd("ionice", &["-c", "1", "-n", "0", "-p", &pid.to_string()]);
+    fn reassert(&mut self) {
+        let items: Vec<(String, String, String)> = self
+            .want
+            .iter()
+            .map(|(p, (w, e))| (p.clone(), w.clone(), e.clone()))
+            .collect();
+        for (p, w, e) in items {
+            if !matches(&p, &e) {
+                write_sys(&p, &w);
+                if self.drift_logged < 100 {
+                    self.drift_logged += 1;
+                    log(&format!("ditimpa pihak lain, ditulis ulang: {}", p));
+                }
+            }
         }
     }
 
-    for (k, v) in SF_HWUI_PROPS {
-        set_prop(k, v);
+    fn restore(&mut self) -> usize {
+        self.want.clear();
+        let mut left = std::mem::take(&mut self.orig);
+        for pass in 0..3 {
+            if left.is_empty() {
+                break;
+            }
+            let mut order: Vec<String> = Vec::new();
+            for k in [DDR_FORCE, DDR_BACKDOOR] {
+                if left.contains_key(k) {
+                    order.push(k.to_string());
+                }
+            }
+            for k in left.keys() {
+                if k != DDR_FORCE && k != DDR_BACKDOOR {
+                    order.push(k.clone());
+                }
+            }
+            for k in order {
+                let v = left[&k].clone();
+                write_sys(&k, &v);
+                if matches(&k, &v) {
+                    left.remove(&k);
+                }
+            }
+            if pass < 2 && !left.is_empty() {
+                thread::sleep(Duration::from_millis(150));
+            }
+        }
+        for k in left.keys() {
+            log(&format!("GAGAL dipulihkan: {}", k));
+        }
+        let n = left.len();
+        self.orig = left;
+        self.persist();
+        n
     }
-
-    if cfg.ui_trace_off {
-        let _ = run_cmd("cmd", &["window", "tracing", "stop"]);
-        let _ = run_cmd("cmd", &["input_method", "tracing", "stop"]);
-        let _ = run_cmd("cmd", &["accessibility", "stop-trace"]);
-    }
-
-    log_msg(
-        log,
-        &format!(
-            "v6.4-rs boot: rcu_exp={} pe={} schedstats={}",
-            read_trim("/sys/kernel/rcu_expedited").unwrap_or_default(),
-            read_trim("/sys/module/workqueue/parameters/power_efficient").unwrap_or_default(),
-            read_trim("/proc/sys/kernel/sched_schedstats").unwrap_or_default()
-        ),
-    );
 }
 
-fn appops_restore(log: &Arc<Mutex<()>>) {
-    let Ok(content) = fs::read_to_string(APPOPS_PATH) else {
-        return;
-    };
-    let mut n = 0usize;
-    for line in content.lines() {
-        let pkg = line.trim();
-        if pkg.is_empty() {
+/// Dipanggil saat start / `irqtune restore`: pulihkan sisa state dari daemon yang mati mendadak.
+fn recover_state() -> usize {
+    let Ok(txt) = fs::read_to_string(rp(STATE_PATH)) else { return 0 };
+    let mut e = Engine::default();
+    for l in txt.lines() {
+        if let Some((p, v)) = l.split_once('\t') {
+            e.orig.insert(p.to_string(), v.to_string());
+        }
+    }
+    let n = e.orig.len();
+    e.restore();
+    n
+}
+
+// ---------------------------------------------------------------- proses
+
+fn cmd0(pid: u32) -> Option<String> {
+    let raw = fs::read(rp(&format!("/proc/{}/cmdline", pid))).ok()?;
+    let first = raw.split(|&b| b == 0).next()?;
+    Some(String::from_utf8_lossy(first).to_string())
+}
+
+/// Cari pid game (nama proses utama persis sama dengan salah satu paket).
+fn find_game(pkgs: &[String], hint: u32) -> u32 {
+    if hint != 0 {
+        if let Some(n) = cmd0(hint) {
+            if pkgs.contains(&n) {
+                return hint;
+            }
+        }
+    }
+    let Ok(rd) = fs::read_dir(rp("/proc")) else { return 0 };
+    for e in rd.flatten() {
+        let Ok(pid) = e.file_name().to_string_lossy().parse::<u32>() else { continue };
+        if let Some(n) = cmd0(pid) {
+            if pkgs.contains(&n) {
+                return pid;
+            }
+        }
+    }
+    0
+}
+
+/// Nice absolut untuk semua thread game (renice biasa cuma kena thread utama).
+fn nice_game(pid: u32, nice: i32) -> usize {
+    let Ok(rd) = fs::read_dir(rp(&format!("/proc/{}/task", pid))) else { return 0 };
+    let mut n = 0;
+    for e in rd.flatten() {
+        if let Ok(tid) = e.file_name().to_string_lossy().parse::<u32>() {
+            if unsafe { setpriority(0, tid, nice) } == 0 {
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
+fn running_app_pkgs() -> HashSet<String> {
+    let mut pkgs = HashSet::new();
+    let Ok(rd) = fs::read_dir(rp("/proc")) else { return pkgs };
+    for e in rd.flatten() {
+        let Ok(pid) = e.file_name().to_string_lossy().parse::<u32>() else { continue };
+        let Ok(status) = fs::read_to_string(rp(&format!("/proc/{}/status", pid))) else { continue };
+        let uid = status
+            .lines()
+            .find_map(|l| l.strip_prefix("Uid:"))
+            .and_then(|r| r.split_whitespace().next())
+            .and_then(|u| u.parse::<u32>().ok())
+            .unwrap_or(0);
+        if uid < 10000 {
             continue;
         }
-        let _ = run_cmd("cmd", &["appops", "set", pkg, "RUN_ANY_IN_BACKGROUND", "default"]);
-        n += 1;
-    }
-    let _ = fs::write(APPOPS_PATH, "");
-    if n > 0 {
-        log_msg(log, &format!("appops dipulihkan untuk {} app", n));
-    }
-}
-
-fn appops_lock(cfg: &Config, pkg: &str) {
-    if !cfg.bg_appops {
-        return;
-    }
-    if matches!(
-        pkg,
-        "com.google.android.gms"
-            | "com.android.systemui"
-            | "com.android.phone"
-            | "com.android.settings"
-    ) {
-        return;
-    }
-    let existing = fs::read_to_string(APPOPS_PATH).unwrap_or_default();
-    if existing.lines().any(|l| l.trim() == pkg) {
-        return;
-    }
-    if run_cmd("cmd", &["appops", "set", pkg, "RUN_ANY_IN_BACKGROUND", "ignore"]) {
-        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(APPOPS_PATH) {
-            let _ = writeln!(f, "{}", pkg);
+        if let Some(name) = cmd0(pid) {
+            let pkg = name.split(':').next().unwrap_or("");
+            if pkg.contains('.') {
+                pkgs.insert(pkg.to_string());
+            }
         }
     }
+    pkgs
 }
 
 fn list_third_party_pkgs() -> HashSet<String> {
@@ -516,213 +561,205 @@ fn list_third_party_pkgs() -> HashSet<String> {
         .unwrap_or_default()
 }
 
-fn running_app_pkgs() -> HashSet<String> {
-    let mut pkgs = HashSet::new();
-    let Ok(entries) = fs::read_dir("/proc") else {
-        return pkgs;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let pid_str = name.to_string_lossy();
-        if !pid_str.chars().all(|c| c.is_ascii_digit()) {
-            continue;
-        }
-        let status_path = entry.path().join("status");
-        let Ok(status) = fs::read_to_string(&status_path) else {
-            continue;
-        };
-        let uid = status
-            .lines()
-            .find_map(|l| l.strip_prefix("Uid:"))
-            .and_then(|r| r.split_whitespace().next())
-            .and_then(|u| u.parse::<u32>().ok())
-            .unwrap_or(0);
-        if uid < 10000 {
-            continue;
-        }
-        if let Ok(cmd) = fs::read_to_string(entry.path().join("cmdline")) {
-            let proc_name = cmd.split('\0').next().unwrap_or("");
-            let pkg = proc_name.split(':').next().unwrap_or("");
-            if !pkg.is_empty() && pkg.contains('.') {
-                pkgs.insert(pkg.to_string());
-            }
-        }
-    }
-    pkgs
+// ---------------------------------------------------------------- bg trim
+
+#[derive(Debug, PartialEq)]
+enum Bg {
+    Skip,
+    Keep,
+    Kill,
 }
 
-fn bg_trim(cfg: &Config, third_party: &HashSet<String>, log: &Arc<Mutex<()>>) {
+fn bg_verdict(pkg: &str, game_pkgs: &[String], third_party: &HashSet<String>) -> Bg {
+    if game_pkgs.iter().any(|g| g == pkg) {
+        return Bg::Skip;
+    }
+    if BG_ALLOW.iter().any(|k| pkg.contains(k)) {
+        return Bg::Keep;
+    }
+    if BG_PROTECT.iter().any(|k| pkg.contains(k)) {
+        return Bg::Skip;
+    }
+    if BG_KILL_SYS.contains(&pkg) || third_party.contains(pkg) {
+        Bg::Kill
+    } else {
+        Bg::Skip
+    }
+}
+
+fn appops_restore() {
+    let Ok(content) = fs::read_to_string(rp(APPOPS_PATH)) else { return };
+    let mut n = 0;
+    for pkg in content.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let _ = run_cmd("cmd", &["appops", "set", pkg, "RUN_ANY_IN_BACKGROUND", "default"]);
+        n += 1;
+    }
+    let _ = fs::write(rp(APPOPS_PATH), "");
+    if n > 0 {
+        log(&format!("appops dipulihkan untuk {} app", n));
+    }
+}
+
+fn appops_lock(cfg: &Config, pkg: &str) {
+    if !cfg.bg_appops
+        || matches!(
+            pkg,
+            "com.google.android.gms" | "com.android.systemui" | "com.android.phone" | "com.android.settings"
+        )
+    {
+        return;
+    }
+    let existing = fs::read_to_string(rp(APPOPS_PATH)).unwrap_or_default();
+    if existing.lines().any(|l| l.trim() == pkg) {
+        return;
+    }
+    if run_cmd("cmd", &["appops", "set", pkg, "RUN_ANY_IN_BACKGROUND", "ignore"]) {
+        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(rp(APPOPS_PATH)) {
+            let _ = writeln!(f, "{}", pkg);
+        }
+    }
+}
+
+fn bg_trim(cfg: &Config, third_party: &HashSet<String>) {
     let mut killed = Vec::new();
     let mut alive = Vec::new();
     for pkg in running_app_pkgs() {
-        if GAME_PKGS.contains(&pkg.as_str()) {
-            continue;
-        }
-        if BG_ALLOW.iter().any(|k| pkg.contains(k)) {
-            alive.push(pkg);
-            continue;
-        }
-        if BG_PROTECT.iter().any(|k| pkg.contains(k)) {
-            continue;
-        }
-        if BG_KILL_SYS.contains(&pkg.as_str()) || third_party.contains(&pkg) {
-            if !run_cmd("cmd", &["activity", "force-stop", &pkg]) {
-                let _ = run_cmd("am", &["force-stop", &pkg]);
+        match bg_verdict(&pkg, &cfg.pkgs, third_party) {
+            Bg::Skip => {}
+            Bg::Keep => alive.push(pkg),
+            Bg::Kill => {
+                if !run_cmd("cmd", &["activity", "force-stop", &pkg]) {
+                    let _ = run_cmd("am", &["force-stop", &pkg]);
+                }
+                appops_lock(cfg, &pkg);
+                killed.push(pkg);
             }
-            appops_lock(cfg, &pkg);
-            killed.push(pkg);
         }
     }
-    log_msg(
-        log,
-        &format!(
-            "bg_trim: stop:{} | tetap:{} | {}",
-            if killed.is_empty() { "-".into() } else { killed.join(" ") },
-            if alive.is_empty() { "-".into() } else { alive.join(" ") },
-            meminfo_summary()
-        ),
-    );
+    if !killed.is_empty() {
+        log(&format!("bg_trim stop: {} | tetap: {}", killed.join(" "), alive.join(" ")));
+    }
 }
 
-fn tp_last_token(path: &str) -> Option<String> {
-    read_trim(path).and_then(|s| s.split_whitespace().last().map(|t| t.to_string()))
-}
+// ---------------------------------------------------------------- boot tweaks (permanen, ringan)
 
-fn tp_assert(cfg: &Config, log: &Arc<Mutex<()>>) {
-    let gs = format!("{}/game_switch_enable", TP_DIR);
-    if cfg.tp_game && Path::new(&gs).exists() && tp_last_token(&gs).as_deref() != Some("1") {
-        if write_sys(&gs, "1") {
-            log_msg(log, "touch: game_switch_enable -> 1");
+fn apply_boot_tweaks(cfg: &Config) {
+    if cfg.vm_tweaks {
+        write_sys("/proc/sys/vm/page-cluster", "0");
+    }
+    if cfg.quiet_printk {
+        if let Ok(cl) = fs::read_to_string(rp("/proc/cmdline")) {
+            if cl.contains("console=") {
+                write_sys("/proc/sys/kernel/printk", "1 4 1 7");
+            }
         }
     }
-    let lim = format!("{}/oppo_tp_limit_enable", TP_DIR);
-    if cfg.tp_nolimit && Path::new(&lim).exists() && tp_last_token(&lim).as_deref() != Some("0") {
-        if write_sys(&lim, "0") {
-            log_msg(log, "touch: oppo_tp_limit_enable -> 0");
-        }
+    for tf in ["/sys/kernel/debug/tracing/tracing_on", "/sys/kernel/tracing/tracing_on"] {
+        write_sys(tf, "0");
     }
+    write_sys("/sys/module/workqueue/parameters/power_efficient", "0");
+    write_sys("/proc/sys/kernel/sched_schedstats", "0");
+    write_sys("/proc/sys/kernel/printk_devkmsg", "off");
+    write_sys("/proc/sys/net/ipv4/tcp_low_latency", "1");
+    log("boot tweaks selesai");
 }
 
-fn tp_restore(cfg: &Config, log: &Arc<Mutex<()>>) {
-    if cfg.tp_game {
-        write_sys(&format!("{}/game_switch_enable", TP_DIR), "0");
-    }
-    if cfg.tp_nolimit {
-        write_sys(&format!("{}/oppo_tp_limit_enable", TP_DIR), "1");
-    }
-    log_msg(log, "touch: dikembalikan");
-}
+// ---------------------------------------------------------------- game on/off
 
-fn game_on(cfg: &Config, gpid: u32, saved: &mut SavedState, log: &Arc<Mutex<()>>) {
+fn game_on(cfg: &Config, eng: &mut Engine) -> usize {
+    // scheduler / cgroup
+    eng.apply(&format!("{}/cpu.uclamp.min", CPUCTL), &cfg.uclamp_min);
+    eng.apply(&format!("{}/cpu.uclamp.latency_sensitive", CPUCTL), &cfg.uclamp_lat);
+    eng.apply(&format!("{}/cpu.shares", CPUCTL), &cfg.shares_top);
     if !cfg.shares_top.is_empty() {
-        saved.save_and_write("/dev/cpuctl/top-app/cpu.shares", &cfg.shares_top);
-        if !cfg.shares_bg.is_empty() {
-            saved.save_and_write("/dev/cpuctl/background/cpu.shares", &cfg.shares_bg);
-        }
+        eng.apply(&format!("{}/cpu.shares", CPUCTL_BG), &cfg.shares_bg);
+    }
+    if cfg.game_cpuset {
+        eng.apply(CPUSET_TOP, &cfg.game_cpus);
     }
     if cfg.eas_game_off {
-        saved.save_and_write(EAS_PATH, "0");
+        eng.apply(EAS_PATH, "0");
     }
     if cfg.cpuidle_off {
         for c in 0..8 {
-            saved.save_and_write(
-                &format!("/sys/devices/system/cpu/cpu{}/cpuidle/state1/disable", c),
-                "1",
-            );
+            eng.apply(&format!("/sys/devices/system/cpu/cpu{}/cpuidle/state1/disable", c), "1");
         }
     }
     if cfg.encore_parity {
         for (p, v) in PARITY_LIST {
-            saved.save_and_write(p, v);
+            eng.apply(p, v);
         }
     }
     if !cfg.cpu_gov_game.is_empty() {
-        if let Ok(entries) = fs::read_dir("/sys/devices/system/cpu/cpufreq") {
-            for e in entries.flatten() {
+        if let Ok(rd) = fs::read_dir(rp("/sys/devices/system/cpu/cpufreq")) {
+            for e in rd.flatten() {
                 let name = e.file_name().to_string_lossy().to_string();
                 if name.starts_with("policy") {
-                    let gov = e.path().join("scaling_governor");
-                    if let Some(p) = gov.to_str() {
-                        saved.save_and_write(p, &cfg.cpu_gov_game);
-                    }
+                    eng.apply(
+                        &format!("/sys/devices/system/cpu/cpufreq/{}/scaling_governor", name),
+                        &cfg.cpu_gov_game,
+                    );
                 }
             }
         }
     }
+
+    // touchscreen
+    if cfg.tp_game {
+        eng.apply(&format!("{}/game_switch_enable", TP_DIR), "1");
+    }
+    if cfg.tp_nolimit {
+        eng.apply(&format!("{}/oppo_tp_limit_enable", TP_DIR), "0");
+    }
+
+    // memori / bus / gpu
     if cfg.ddr_backdoor {
-        saved.save_and_write(DDR_BACKDOOR, "1");
+        eng.apply(DDR_BACKDOOR, "1");
     }
-    renice(gpid, -10);
-    if cfg.sys_renice {
-        for sp in pids_of("system_server") {
-            renice(sp, -10);
-        }
-        for sp in pids_of("com.android.systemui") {
-            renice(sp, -5);
-        }
-    }
-    if !cfg.ddr_game_min.is_empty() {
-        saved.save_and_write(DDR_FORCE, &cfg.ddr_game_min);
-        saved.save_and_write(DDR_MIN, &cfg.ddr_game_min);
-    }
-    if !cfg.ddr_game_max.is_empty() {
-        saved.save_and_write(DDR_MAX, &cfg.ddr_game_max);
-    }
-    if !cfg.mtx_game_min.is_empty() {
-        saved.save_and_write(MTX_MIN, &cfg.mtx_game_min);
-    }
-    if !cfg.dpu_game_min.is_empty() {
-        saved.save_and_write(DPU_MIN, &cfg.dpu_game_min);
-    }
+    eng.apply(DDR_FORCE, &cfg.ddr_game_min);
+    // max dulu baru min, supaya min baru tidak ditolak kernel
+    eng.apply(DDR_MAX, &cfg.ddr_game_max);
+    eng.apply(DDR_MIN, &cfg.ddr_game_min);
+    eng.apply(MTX_MIN, &cfg.mtx_game_min);
+    eng.apply(DPU_MIN, &cfg.dpu_game_min);
     if !cfg.gpu_game_min.is_empty() {
-        saved.save_and_write(&format!("{}/governor", GPU_DIR), "performance");
-        saved.save_and_write(&format!("{}/min_freq", GPU_DIR), &cfg.gpu_game_min);
+        eng.apply(&format!("{}/governor", GPU_DIR), "performance");
+        eng.apply(&format!("{}/min_freq", GPU_DIR), &cfg.gpu_game_min);
     }
-    saved.save_bracket_and_write(MALI_PP, "always_on");
-    if !cfg.vm_game_swap.is_empty() {
-        saved.save_and_write(VM_SWAP, &cfg.vm_game_swap);
-    }
-    if !cfg.vm_game_vfs.is_empty() {
-        saved.save_and_write(VM_VFS, &cfg.vm_game_vfs);
-    }
-    if !cfg.ufs_ra_game.is_empty() || !cfg.ufs_sched_game.is_empty() {
-        for q in ["sda", "sdb", "sdc"] {
-            let base = format!("/sys/block/{}/queue", q);
-            if !Path::new(&base).is_dir() {
-                continue;
-            }
-            if !cfg.ufs_ra_game.is_empty() {
-                saved.save_and_write(&format!("{}/read_ahead_kb", base), &cfg.ufs_ra_game);
-            }
-            if !cfg.ufs_sched_game.is_empty() {
-                saved.save_bracket_and_write(&format!("{}/scheduler", base), &cfg.ufs_sched_game);
-            }
-            saved.save_and_write(&format!("{}/iostats", base), "0");
-            saved.save_and_write(&format!("{}/rq_affinity", base), "2");
+    eng.apply(MALI_PP, "always_on");
+    eng.apply(VM_SWAP, &cfg.vm_game_swap);
+    eng.apply(VM_VFS, &cfg.vm_game_vfs);
+
+    // storage
+    for q in ["sda", "sdb", "sdc"] {
+        let base = format!("/sys/block/{}/queue", q);
+        if !Path::new(&rp(&base)).is_dir() {
+            continue;
         }
+        eng.apply(&format!("{}/read_ahead_kb", base), &cfg.ufs_ra_game);
+        eng.apply(&format!("{}/scheduler", base), &cfg.ufs_sched_game);
+        eng.apply(&format!("{}/iostats", base), "0");
+        eng.apply(&format!("{}/rq_affinity", base), "2");
     }
-    log_msg(log, &format!("game ON (pid={})", gpid));
+
+    eng.persist();
+    eng.orig.len()
 }
 
-fn game_off(cfg: &Config, saved: &mut SavedState, log: &Arc<Mutex<()>>) {
-    if cfg.sys_renice {
-        for sp in pids_of("system_server") {
-            renice(sp, 0);
-        }
-        for sp in pids_of("com.android.systemui") {
-            renice(sp, 0);
-        }
+fn game_off(eng: &mut Engine) {
+    appops_restore();
+    let bad = eng.restore();
+    if bad == 0 {
+        log("game OFF: semua nilai asli dipulihkan");
+    } else {
+        log(&format!("game OFF: {} node gagal dipulihkan (coba `irqtune restore`)", bad));
     }
-    tp_restore(cfg, log);
-    appops_restore(log);
-    saved.restore_all();
-    log_msg(log, "game OFF: selesai dipulihkan");
 }
+
+// ---------------------------------------------------------------- IRQ
 
 fn find_irq(target: &str) -> (Option<String>, Option<String>) {
-    let Ok(text) = fs::read_to_string(INTERRUPTS_PATH) else {
-        return (None, None);
-    };
+    let Ok(text) = fs::read_to_string(rp(INTERRUPTS_PATH)) else { return (None, None) };
     for line in text.lines() {
         let cols: Vec<&str> = line.split_whitespace().collect();
         if cols.last().copied() != Some(target) {
@@ -732,15 +769,15 @@ fn find_irq(target: &str) -> (Option<String>, Option<String>) {
         let hw = cols
             .iter()
             .position(|&c| c == "GICv3")
-            .and_then(|idx| cols.get(idx + 1).map(|s| s.to_string()));
+            .and_then(|i| cols.get(i + 1).map(|s| s.to_string()));
         return (irq, hw);
     }
     (None, None)
 }
 
-fn setup_irq(moddir: &str, cfg: &Config, log: &Arc<Mutex<()>>) {
+fn setup_irq(moddir: &str, cfg: &Config) {
     if !cfg.irq_pin {
-        log_msg(log, "IRQ_PIN=0, bagian IRQ dilewati");
+        log("IRQ_PIN=0, bagian IRQ dilewati");
         return;
     }
     let (n_gpu, h_gpu) = find_irq("23100000.gpu");
@@ -752,30 +789,29 @@ fn setup_irq(moddir: &str, cfg: &Config, log: &Arc<Mutex<()>>) {
         .flatten()
         .filter(|h| !h.is_empty() && h.chars().all(|c| c.is_ascii_digit()))
         .collect();
-
     if ignored.is_empty() {
-        log_msg(log, "ERR: hwirq tidak ketemu, IRQ dilewati");
+        log("ERR: hwirq tidak ketemu, IRQ dilewati");
         return;
     }
 
     let list = ignored.join(",");
     let conf_path = format!("{}/uniber.conf", moddir);
-    let conf_body = format!(
+    let body = format!(
         "# uniber.conf - dibuat oleh IRQTune\nIGNORED_IRQ_NO = {}\nRUN_INTERVAL = 5\n",
         list
     );
-    if fs::write(&conf_path, conf_body).is_err() {
-        log_msg(log, "ERR: gagal menulis uniber.conf");
+    if fs::write(&conf_path, body).is_err() {
+        log("ERR: gagal menulis uniber.conf");
         return;
     }
     let _ = run_cmd("chmod", &["644", &conf_path]);
     let _ = run_cmd("chcon", &["u:object_r:vendor_configs_file:s0", &conf_path]);
     let _ = run_cmd("umount", &[UNIBER_TARGET]);
     if !run_cmd("mount", &["-o", "bind", &conf_path, UNIBER_TARGET]) {
-        log_msg(log, "ERR: bind uniber.conf gagal");
+        log("ERR: bind uniber.conf gagal");
         return;
     }
-    log_msg(log, &format!("bind conf OK (IGNORED_IRQ_NO={})", list));
+    log(&format!("bind conf OK (IGNORED_IRQ_NO={})", list));
 
     let _ = run_cmd("stop", &["uniber"]);
     thread::sleep(Duration::from_secs(1));
@@ -789,20 +825,17 @@ fn setup_irq(moddir: &str, cfg: &Config, log: &Arc<Mutex<()>>) {
     ];
     for (irq, cpu) in &pins {
         if let Some(n) = irq {
-            let p = format!("/proc/irq/{}/smp_affinity_list", n);
-            if write_sys(&p, cpu) {
-                log_msg(log, &format!("irq {} -> cpu{}", n, cpu));
+            if write_sys(&format!("/proc/irq/{}/smp_affinity_list", n), cpu) {
+                log(&format!("irq {} -> cpu{}", n, cpu));
             }
         }
     }
 
-    let log_repin = Arc::clone(log);
     thread::spawn(move || {
         let mut fixn = 0u32;
         loop {
             thread::sleep(Duration::from_secs(5));
-            let cur_cfg = Config::load();
-            if !cur_cfg.irq_pin {
+            if !Config::load().irq_pin {
                 break;
             }
             for (irq, want) in &pins {
@@ -812,11 +845,8 @@ fn setup_irq(moddir: &str, cfg: &Config, log: &Arc<Mutex<()>>) {
                     if got != *want {
                         write_sys(&p, want);
                         fixn += 1;
-                        if fixn <= 200 {
-                            log_msg(
-                                &log_repin,
-                                &format!("IRQ RE-PIN irq {}: cpu{} -> cpu{}", n, got, want),
-                            );
+                        if fixn <= 100 {
+                            log(&format!("IRQ re-pin irq {}: cpu{} -> cpu{}", n, got, want));
                         }
                     }
                 }
@@ -825,139 +855,282 @@ fn setup_irq(moddir: &str, cfg: &Config, log: &Arc<Mutex<()>>) {
     });
 }
 
+// ---------------------------------------------------------------- main loop
+
+fn focused_top(pid: u32) -> bool {
+    pid != 0 && read_trim(&format!("/proc/{}/cpuset", pid)).as_deref() == Some("/top-app")
+}
+
+fn nap(secs: u64) {
+    for _ in 0..secs {
+        if STOP.load(Ordering::SeqCst) {
+            return;
+        }
+        thread::sleep(Duration::from_secs(1));
+    }
+}
+
+fn run_loop() {
+    let mut eng = Engine::default();
+    let mut last_pid = 0u32;
+    let mut mode_on = false;
+    let mut unf: i64 = 0;
+    let mut bgc: i64 = 0;
+    let mut tick: u64 = 0;
+    let mut third_party: HashSet<String> = HashSet::new();
+
+    loop {
+        if STOP.load(Ordering::SeqCst) {
+            if mode_on {
+                game_off(&mut eng);
+            }
+            log("daemon berhenti");
+            return;
+        }
+        tick += 1;
+        let cfg = Config::load();
+        if bgc == 0 && !mode_on {
+            bgc = cfg.bg_sweep;
+        }
+
+        let gpid = find_game(&cfg.pkgs, last_pid);
+        last_pid = gpid;
+        let focused = focused_top(gpid);
+
+        if focused {
+            unf = 0;
+        } else if mode_on {
+            unf += 3;
+        }
+        // game mati = langsung pulih; kehilangan fokus = tunggu focus_grace
+        let eff = gpid != 0 && (focused || (mode_on && unf < cfg.focus_grace));
+
+        if focused && !mode_on {
+            if cfg.bg_trim {
+                third_party = list_third_party_pkgs();
+            }
+            let n = game_on(&cfg, &mut eng);
+            let t = nice_game(gpid, cfg.game_nice);
+            log(&format!(
+                "game ON pid={} node={} thread_nice={}",
+                gpid, n, t
+            ));
+            mode_on = true;
+            bgc = cfg.bg_sweep;
+        } else if mode_on && !eff {
+            game_off(&mut eng);
+            mode_on = false;
+        }
+
+        if mode_on {
+            eng.reassert();
+            if tick % 5 == 0 && focused && cfg.game_nice != 0 {
+                nice_game(gpid, cfg.game_nice);
+            }
+        }
+
+        if mode_on && focused && cfg.bg_trim {
+            bgc += 3;
+            if bgc >= cfg.bg_sweep {
+                bgc = 0;
+                bg_trim(&cfg, &third_party);
+            }
+        } else if mode_on {
+            bgc = -cfg.bg_hold;
+        }
+
+        nap(3);
+    }
+}
+
 fn main() {
-    let args: Vec<String> = env::args().collect();
-    let now_mode = args.iter().any(|a| a == "now");
+    let args: Vec<String> = env::args().skip(1).collect();
+    init_tz();
+
+    if args.iter().any(|a| a == "restore") {
+        println!("restore: {} node diproses", recover_state());
+        appops_restore();
+        return;
+    }
+
     let moddir = env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.to_string_lossy().to_string()))
         .unwrap_or_else(|| ".".into());
 
-    if !now_mode {
+    if !args.iter().any(|a| a == "now") {
         while get_prop("sys.boot_completed") != "1" {
             thread::sleep(Duration::from_secs(2));
         }
         thread::sleep(Duration::from_secs(20));
     }
 
-    let _ = fs::write(LOG_PATH, "");
-    let log = Arc::new(Mutex::new(()));
-    let boot_cfg = Config::load();
+    install_signals();
+    let _ = fs::write(rp(LOG_PATH), "");
+    let rec = recover_state();
+    if rec > 0 {
+        log(&format!("sisa state sesi sebelumnya dipulihkan ({} node)", rec));
+    }
+    let cfg = Config::load();
+    apply_boot_tweaks(&cfg);
+    appops_restore();
+    setup_irq(&moddir, &cfg);
+    log(&format!(
+        "daemon aktif v6.5-rs pkgs={} cpuset={} gov={} ddr={}-{} gpu={}",
+        cfg.pkgs.join(","),
+        cfg.game_cpus,
+        cfg.cpu_gov_game,
+        cfg.ddr_game_min,
+        cfg.ddr_game_max,
+        cfg.gpu_game_min
+    ));
+    run_loop();
+}
 
-    apply_boot_tweaks(&boot_cfg, &log);
-    appops_restore(&log);
-    setup_irq(&moddir, &boot_cfg, &log);
+// ---------------------------------------------------------------- tes (host, fake root)
 
-    log_msg(
-        &log,
-        &format!(
-            "game daemon aktif (cpuset={} game={} gov={} ddr={}-{} gpu={})",
-            boot_cfg.game_cpuset,
-            boot_cfg.game_cpus,
-            boot_cfg.cpu_gov_game,
-            boot_cfg.ddr_game_min,
-            boot_cfg.ddr_game_max,
-            boot_cfg.gpu_game_min
-        ),
-    );
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
 
-    let mut last_pid = 0u32;
-    let mut mode_on = false;
-    let mut unf: u64 = 0;
-    let mut bgc: i64 = 0;
-    let mut third_party: HashSet<String> = HashSet::new();
-    let mut saved = SavedState::default();
+    fn root() -> PathBuf {
+        static R: OnceLock<PathBuf> = OnceLock::new();
+        R.get_or_init(|| {
+            let d = env::temp_dir().join(format!("irqtune-test-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&d);
+            fs::create_dir_all(&d).unwrap();
+            env::set_var("IRQTUNE_ROOT", &d);
+            d
+        })
+        .clone()
+    }
 
-    loop {
-        let cfg = Config::load();
-        let mut gpid = 0u32;
-        for pkg in GAME_PKGS {
-            if let Some(&p) = pids_of(pkg).first() {
-                gpid = p;
-                break;
-            }
-        }
+    fn put(p: &str, v: &str) {
+        let full = format!("{}{}", root().display(), p);
+        fs::create_dir_all(Path::new(&full).parent().unwrap()).unwrap();
+        fs::write(full, v).unwrap();
+    }
 
-        if gpid == 0 {
-            last_pid = 0;
-        } else if gpid != last_pid {
-            last_pid = gpid;
-            if cfg.pre_game_clean {
-                let kill = cfg.pre_game_kill;
-                let log_c = Arc::clone(&log);
-                thread::spawn(move || {
-                    thread::sleep(Duration::from_secs(6));
-                    log_msg(&log_c, &format!("pre-game clean sebelum: {}", meminfo_summary()));
-                    if kill {
-                        let _ = run_cmd("am", &["kill-all"]);
-                    }
-                    write_sys("/proc/sys/vm/compact_memory", "1");
-                    thread::sleep(Duration::from_secs(4));
-                    log_msg(&log_c, &format!("pre-game clean sesudah: {}", meminfo_summary()));
-                });
-            }
-        }
+    fn get(p: &str) -> String {
+        fs::read_to_string(format!("{}{}", root().display(), p)).unwrap().trim().to_string()
+    }
 
-        let focused = gpid != 0
-            && read_trim(&format!("/proc/{}/cpuset", gpid)).as_deref() == Some("/top-app");
-        if focused {
-            unf = 0;
-        } else if mode_on {
-            unf += 3;
-        }
-        let eff = focused || (mode_on && unf < cfg.focus_grace);
+    #[test]
+    fn config_parse() {
+        let c = Config::parse("GAME_PKGS=\"a.b c.d\"\nDDR_GAME_MIN=1333 # x\nBG_TRIM=0\nGAME_NICE=-5\nCPUIDLE_OFF=true\n");
+        assert_eq!(c.pkgs, vec!["a.b", "c.d"]);
+        assert_eq!(c.ddr_game_min, "1333");
+        assert!(!c.bg_trim);
+        assert!(c.cpuidle_off);
+        assert_eq!(c.game_nice, -5);
+        assert!(Config::default().pkgs.contains(&"com.tencent.igfit".to_string()));
+    }
 
-        if cfg.game_cpuset {
-            let want = if eff { &cfg.game_cpus } else { &cfg.normal_cpus };
-            if read_trim(CPUSET_TOP).as_deref() != Some(want.as_str()) {
-                if write_sys(CPUSET_TOP, want) {
-                    log_msg(&log, &format!("top-app cpus -> {}", want));
-                }
-            }
-        }
+    #[test]
+    fn snapshot_and_match() {
+        root();
+        put("/sys/t1/pp", "demand coarse_demand [always_on]\n");
+        put("/proc/touchpanel/t_x", "x: 3\n");
+        put("/sys/t1/uc", "80.00\n");
+        assert_eq!(snapshot("/sys/t1/pp").unwrap(), "always_on");
+        assert!(matches("/sys/t1/uc", "80"));
+        assert!(!matches("/sys/t1/uc", "30"));
+    }
 
-        if !cfg.uclamp_min.is_empty() {
-            let p = format!("{}/cpu.uclamp.min", CPUCTL);
-            let cur = read_trim(&p).unwrap_or_default();
-            if cur != cfg.uclamp_min && cur != format!("{}.00", cfg.uclamp_min) {
-                write_sys(&p, &cfg.uclamp_min);
-            }
-        }
-        if !cfg.uclamp_lat.is_empty() {
-            let p = format!("{}/cpu.uclamp.latency_sensitive", CPUCTL);
-            if read_trim(&p).as_deref() != Some(cfg.uclamp_lat.as_str()) {
-                write_sys(&p, &cfg.uclamp_lat);
-            }
-        }
+    #[test]
+    fn find_game_exact() {
+        root();
+        put("/proc/4242/cmdline", "com.tencent.igfit\0");
+        put("/proc/4243/cmdline", "com.tencent.igfit:plugin\0");
+        let pk = vec!["com.tencent.igfit".to_string()];
+        assert_eq!(find_game(&pk, 0), 4242);
+        assert_eq!(find_game(&pk, 4242), 4242);
+        assert_eq!(find_game(&["nope.app".to_string()], 0), 0);
+    }
 
-        if eff {
-            tp_assert(&cfg, &log);
-        }
+    #[test]
+    fn bg_rules() {
+        let g = vec!["com.tencent.igfit".to_string()];
+        let tp: HashSet<String> = ["com.foo.bar".to_string(), "com.termux".to_string()].into();
+        assert_eq!(bg_verdict("com.tencent.igfit", &g, &tp), Bg::Skip);
+        assert_eq!(bg_verdict("com.whatsapp", &g, &tp), Bg::Keep);
+        assert_eq!(bg_verdict("com.termux", &g, &tp), Bg::Skip);
+        assert_eq!(bg_verdict("com.foo.bar", &g, &tp), Bg::Kill);
+        assert_eq!(bg_verdict("com.google.android.apps.photos", &g, &tp), Bg::Kill);
+        assert_eq!(bg_verdict("com.android.vending", &g, &tp), Bg::Kill);
+        assert_eq!(bg_verdict("com.random.system", &g, &tp), Bg::Skip);
+    }
 
-        if cfg.bg_trim && focused {
-            bgc += 3;
-            if bgc >= cfg.bg_sweep as i64 {
-                bgc = 0;
-                if third_party.is_empty() {
-                    third_party = list_third_party_pkgs();
-                }
-                bg_trim(&cfg, &third_party, &log);
-            }
-        } else if mode_on {
-            bgc = -cfg.bg_hold;
-        } else {
-            bgc = cfg.bg_sweep as i64;
-        }
+    #[test]
+    fn full_cycle_and_crash_recovery() {
+        root();
+        put("/data/local/tmp/.keep", "");
+        put(&format!("{}/cpu.uclamp.min", CPUCTL), "0.00\n");
+        put(&format!("{}/cpu.uclamp.latency_sensitive", CPUCTL), "0\n");
+        put(&format!("{}/cpu.shares", CPUCTL), "1024\n");
+        put(&format!("{}/cpu.shares", CPUCTL_BG), "512\n");
+        put(CPUSET_TOP, "0-7\n");
+        put(EAS_PATH, "1\n");
+        put("/sys/devices/system/cpu/cpu1/cpuidle/state1/disable", "0\n");
+        put("/sys/devices/system/cpu/cpufreq/policy0/scaling_governor", "schedutil\n");
+        put("/sys/devices/system/cpu/cpufreq/policy6/scaling_governor", "schedutil\n");
+        put(DDR_BACKDOOR, "0\n");
+        put(DDR_FORCE, "0\n");
+        put(DDR_MIN, "256\n");
+        put(DDR_MAX, "1600\n");
+        put(MTX_MIN, "76800000\n");
+        put(&format!("{}/governor", GPU_DIR), "simple_ondemand\n");
+        put(&format!("{}/min_freq", GPU_DIR), "384000000\n");
+        put(MALI_PP, "demand [coarse_demand] always_on\n");
+        put(VM_SWAP, "40\n");
+        put("/proc/touchpanel/game_switch_enable", "enable: 0\n");
+        put("/proc/touchpanel/oppo_tp_limit_enable", "1\n");
+        put("/sys/block/sda/queue/scheduler", "[mq-deadline] none\n");
+        put("/sys/block/sda/queue/read_ahead_kb", "128\n");
 
-        if focused && !mode_on {
-            third_party = list_third_party_pkgs();
-            game_on(&cfg, gpid, &mut saved, &log);
-            mode_on = true;
-        } else if !eff && mode_on {
-            game_off(&cfg, &mut saved, &log);
-            mode_on = false;
-        }
+        let mut cfg = Config::default();
+        cfg.gpu_game_min = "900000000".into();
+        let mut eng = Engine::default();
+        let n = game_on(&cfg, &mut eng);
+        assert!(n >= 15, "node tersimpan: {}", n);
+        assert_eq!(get(&format!("{}/cpu.uclamp.min", CPUCTL)), "80");
+        assert_eq!(get(CPUSET_TOP), "1-7");
+        assert_eq!(get(EAS_PATH), "0");
+        assert_eq!(get("/sys/devices/system/cpu/cpufreq/policy6/scaling_governor"), "performance");
+        assert_eq!(get(DDR_MIN), "1600");
+        assert_eq!(get(&format!("{}/min_freq", GPU_DIR)), "900000000");
+        assert_eq!(get("/proc/touchpanel/game_switch_enable"), "1");
+        assert_eq!(get("/sys/block/sda/queue/scheduler"), "none");
+        assert!(Path::new(&rp(STATE_PATH)).exists());
 
-        thread::sleep(Duration::from_secs(3));
+        // pihak lain menimpa -> reassert
+        put(&format!("{}/cpu.uclamp.min", CPUCTL), "0.00\n");
+        eng.reassert();
+        assert_eq!(get(&format!("{}/cpu.uclamp.min", CPUCTL)), "80");
+
+        // pulihkan
+        assert_eq!(eng.restore(), 0);
+        assert_eq!(get(&format!("{}/cpu.uclamp.min", CPUCTL)), "0.00");
+        assert_eq!(get(CPUSET_TOP), "0-7");
+        assert_eq!(get(EAS_PATH), "1");
+        assert_eq!(get(DDR_FORCE), "0");
+        assert_eq!(get(DDR_MIN), "256");
+        assert_eq!(get(&format!("{}/governor", GPU_DIR)), "simple_ondemand");
+        assert_eq!(get(MALI_PP), "coarse_demand");
+        assert_eq!(get("/sys/block/sda/queue/scheduler"), "mq-deadline");
+        assert_eq!(get("/proc/touchpanel/game_switch_enable"), "0");
+        assert!(!Path::new(&rp(STATE_PATH)).exists());
+
+        // crash: game_on lalu "daemon mati", engine baru memulihkan dari state file
+        let mut eng2 = Engine::default();
+        game_on(&cfg, &mut eng2);
+        assert_eq!(get(VM_SWAP), "10");
+        drop(eng2);
+        assert!(recover_state() >= 15);
+        assert_eq!(get(VM_SWAP), "40");
+        assert_eq!(get(DDR_MAX), "1600");
+        assert_eq!(get(CPUSET_TOP), "0-7");
+        assert!(!Path::new(&rp(STATE_PATH)).exists());
     }
 }
