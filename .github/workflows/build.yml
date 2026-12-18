@@ -3,23 +3,49 @@ name: Build IRQTune Rust (ARM64)
 on:
   push:
     branches: [ main, master ]
+    paths:
+      - 'src/**'
+      - 'Cargo.toml'
+      - '.github/workflows/build.yml'
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-unknown-linux-musl
-      - name: Install musl cross linker
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install cross linker
         run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu musl-tools
+
+      # tes logika di host (fake sysfs), gagal = build berhenti
+      - name: Test
+        run: cargo test --release
+
       - name: Build static ARM64 release
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: aarch64-linux-gnu-gcc
         run: cargo build --release --target aarch64-unknown-linux-musl
+
+      - name: Verify binary
+        run: |
+          BIN=target/aarch64-unknown-linux-musl/release/irqtune
+          file "$BIN"
+          file "$BIN" | grep -q "ARM aarch64"
+          file "$BIN" | grep -Eq "statically linked|static-pie linked"
+          ls -l "$BIN"
+
       - uses: actions/upload-artifact@v4
         with:
           name: irqtune-arm64
           path: target/aarch64-unknown-linux-musl/release/irqtune
+          if-no-files-found: error
