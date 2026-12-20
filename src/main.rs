@@ -7,7 +7,8 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::os::unix::fs::MetadataExt;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const LOG_PATH: &str = "/data/local/tmp/irqtune.log";
 const OVR_PATH: &str = "/data/local/tmp/irqtune.conf";
@@ -213,6 +214,7 @@ struct Config {
     mtx_game_min: String,
     dpu_game_min: String,
     gpu_game_min: String,
+    gpu_game_max: String,
     eas_game_off: bool,
     encore_parity: bool,
     cpu_gov_game: String,
@@ -255,7 +257,8 @@ impl Default for Config {
             ddr_backdoor: true,
             mtx_game_min: "512000000".into(),
             dpu_game_min: "384000000".into(),
-            gpu_game_min: "900000000".into(),
+            gpu_game_min: "650000000".into(),
+            gpu_game_max: String::new(),
             eas_game_off: true,
             encore_parity: true,
             cpu_gov_game: "performance".into(),
@@ -316,6 +319,7 @@ impl Config {
                 "MTX_GAME_MIN" => c.mtx_game_min = val.into(),
                 "DPU_GAME_MIN" => c.dpu_game_min = val.into(),
                 "GPU_GAME_MIN" => c.gpu_game_min = val.into(),
+                "GPU_GAME_MAX" => c.gpu_game_max = val.into(),
                 "EAS_GAME_OFF" => c.eas_game_off = on,
                 "ENCORE_PARITY" => c.encore_parity = on,
                 "CPU_GOV_GAME" => c.cpu_gov_game = val.into(),
@@ -361,6 +365,29 @@ impl Config {
             }
         }
         c
+    }
+}
+
+/// Config dibaca ulang hanya kalau mtime file berubah (bukan tiap tick).
+struct ConfigCache {
+    cfg: Config,
+    mtime: Option<SystemTime>,
+    loaded: bool,
+}
+
+impl ConfigCache {
+    fn new() -> Self {
+        Self { cfg: Config::default(), mtime: None, loaded: false }
+    }
+
+    fn get(&mut self) -> &Config {
+        let m = fs::metadata(rp(OVR_PATH)).and_then(|m| m.modified()).ok();
+        if !self.loaded || m != self.mtime {
+            self.cfg = Config::load();
+            self.mtime = m;
+            self.loaded = true;
+        }
+        &self.cfg
     }
 }
 
@@ -520,6 +547,20 @@ fn find_game(pkgs: &[String], hint: u32) -> u32 {
     0
 }
 
+/// Game di cgroup top-app (cuma beberapa pid, jauh lebih murah dari scan seluruh /proc).
+/// None = cgroup tidak tersedia (pakai scan penuh), Some(0) = tidak ada game, Some(pid) = game.
+fn top_app_game(pkgs: &[String]) -> Option<u32> {
+    let txt = fs::read_to_string(rp("/dev/cpuset/top-app/cgroup.procs")).ok()?;
+    for pid in txt.lines().filter_map(|l| l.trim().parse::<u32>().ok()) {
+        if let Some(n) = cmd0(pid) {
+            if pkgs.contains(&n) {
+                return Some(pid);
+            }
+        }
+    }
+    Some(0)
+}
+
 /// Nice absolut untuk semua thread game (renice biasa cuma kena thread utama).
 fn nice_game(pid: u32, nice: i32) -> usize {
     let Ok(rd) = fs::read_dir(rp(&format!("/proc/{}/task", pid))) else { return 0 };
@@ -539,14 +580,9 @@ fn running_app_pkgs() -> HashSet<String> {
     let Ok(rd) = fs::read_dir(rp("/proc")) else { return pkgs };
     for e in rd.flatten() {
         let Ok(pid) = e.file_name().to_string_lossy().parse::<u32>() else { continue };
-        let Ok(status) = fs::read_to_string(rp(&format!("/proc/{}/status", pid))) else { continue };
-        let uid = status
-            .lines()
-            .find_map(|l| l.strip_prefix("Uid:"))
-            .and_then(|r| r.split_whitespace().next())
-            .and_then(|u| u.parse::<u32>().ok())
-            .unwrap_or(0);
-        if uid < 10000 {
+        // pemilik /proc/<pid> = uid proses (1 stat, tanpa baca status)
+        let Ok(md) = fs::metadata(rp(&format!("/proc/{}", pid))) else { continue };
+        if md.uid() < 10000 {
             continue;
         }
         if let Some(name) = cmd0(pid) {
@@ -796,6 +832,10 @@ fn game_on(cfg: &Config, eng: &mut Engine) -> usize {
     eng.apply(DPU_MIN, &cfg.dpu_game_min);
     if !cfg.gpu_game_min.is_empty() {
         eng.apply(&format!("{}/governor", GPU_DIR), "performance");
+        // max_freq bawaan bisa lebih rendah dari OPP tertinggi (mis. 650 MHz padahal OPP OC 900 ada),
+        // dan min_freq di atas max_freq ditolak kernel. Naikkan max dulu (default = nilai min), baru min.
+        let gmax = if cfg.gpu_game_max.is_empty() { &cfg.gpu_game_min } else { &cfg.gpu_game_max };
+        eng.apply(&format!("{}/max_freq", GPU_DIR), gmax);
         eng.apply(&format!("{}/min_freq", GPU_DIR), &cfg.gpu_game_min);
     }
     eng.apply(MALI_PP, "always_on");
@@ -847,10 +887,10 @@ fn find_irq(target: &str) -> (Option<String>, Option<String>) {
     (None, None)
 }
 
-fn setup_irq(moddir: &str, cfg: &Config) {
+fn setup_irq(moddir: &str, cfg: &Config) -> Option<Vec<(Option<String>, String)>> {
     if !cfg.irq_pin {
         log("IRQ_PIN=0, bagian IRQ dilewati");
-        return;
+        return None;
     }
     let (n_gpu, h_gpu) = find_irq("23100000.gpu");
     let (n_ufs, h_ufs) = find_irq("ufshcd");
@@ -863,7 +903,7 @@ fn setup_irq(moddir: &str, cfg: &Config) {
         .collect();
     if ignored.is_empty() {
         log("ERR: hwirq tidak ketemu, IRQ dilewati");
-        return;
+        return None;
     }
 
     let list = ignored.join(",");
@@ -874,14 +914,14 @@ fn setup_irq(moddir: &str, cfg: &Config) {
     );
     if fs::write(&conf_path, body).is_err() {
         log("ERR: gagal menulis uniber.conf");
-        return;
+        return None;
     }
     let _ = run_cmd("chmod", &["644", &conf_path]);
     let _ = run_cmd("chcon", &["u:object_r:vendor_configs_file:s0", &conf_path]);
     let _ = run_cmd("umount", &[UNIBER_TARGET]);
     if !run_cmd("mount", &["-o", "bind", &conf_path, UNIBER_TARGET]) {
         log("ERR: bind uniber.conf gagal");
-        return;
+        return None;
     }
     log(&format!("bind conf OK (IGNORED_IRQ_NO={})", list));
 
@@ -903,28 +943,24 @@ fn setup_irq(moddir: &str, cfg: &Config) {
         }
     }
 
-    thread::spawn(move || {
-        let mut fixn = 0u32;
-        loop {
-            thread::sleep(Duration::from_secs(5));
-            if !Config::load().irq_pin {
-                break;
-            }
-            for (irq, want) in &pins {
-                let Some(n) = irq else { continue };
-                let p = format!("/proc/irq/{}/smp_affinity_list", n);
-                if let Some(got) = read_trim(&p) {
-                    if got != *want {
-                        write_sys(&p, want);
-                        fixn += 1;
-                        if fixn <= 100 {
-                            log(&format!("IRQ re-pin irq {}: cpu{} -> cpu{}", n, got, want));
-                        }
-                    }
+    Some(pins)
+}
+
+/// Pasang ulang affinity IRQ kalau ada yang mengembalikannya (dipanggil dari loop utama, tanpa thread).
+fn repin(pins: &[(Option<String>, String)], fixn: &mut u32) {
+    for (irq, want) in pins {
+        let Some(n) = irq else { continue };
+        let p = format!("/proc/irq/{}/smp_affinity_list", n);
+        if let Some(got) = read_trim(&p) {
+            if got != *want {
+                write_sys(&p, want);
+                *fixn += 1;
+                if *fixn <= 100 {
+                    log(&format!("IRQ re-pin irq {}: cpu{} -> cpu{}", n, got, want));
                 }
             }
         }
-    });
+    }
 }
 
 // ---------------------------------------------------------------- main loop
@@ -948,8 +984,12 @@ fn nap(secs: u64) {
     }
 }
 
-fn run_loop() {
+fn run_loop(pins: Option<Vec<(Option<String>, String)>>) {
     let mut eng = Engine::default();
+    let mut ccache = ConfigCache::new();
+    let mut repin_at = Instant::now();
+    let mut repin_fix = 0u32;
+    let mut game_ticks: u64 = 0;
     let mut last_pid = 0u32;
     let mut mode_on = false;
     let mut unf: i64 = 0;
@@ -970,23 +1010,36 @@ fn run_loop() {
             return;
         }
         tick += 1;
-        let cfg = Config::load();
+        let cfg = ccache.get().clone();
         if bgc == 0 && !mode_on {
             bgc = cfg.bg_sweep;
         }
 
-        let gpid = find_game(&cfg.pkgs, last_pid);
+        // deteksi: cukup baca pid di top-app; game yang sudah dikenal dicek lewat 1 cmdline
+        let (gpid, focused) = match top_app_game(&cfg.pkgs) {
+            Some(p) if p != 0 => (p, true),
+            Some(_) => {
+                let alive = last_pid != 0
+                    && cmd0(last_pid).map_or(false, |n| cfg.pkgs.contains(&n));
+                (if alive { last_pid } else { 0 }, false)
+            }
+            None => {
+                let g = find_game(&cfg.pkgs, last_pid);
+                (g, focused_top(g))
+            }
+        };
         if gpid != 0 && gpid != last_pid && cfg.pre_game_clean {
             let kill = cfg.pre_game_kill;
             thread::spawn(move || clean_mem(kill));
         }
         last_pid = gpid;
-        let focused = focused_top(gpid);
+        // idle: tick 5 detik (hemat), saat game: 3 detik
+        let step: u64 = if mode_on { 3 } else { 5 };
 
         if focused {
             unf = 0;
         } else if mode_on {
-            unf += 3;
+            unf += step as i64;
         }
         // game mati = langsung pulih; kehilangan fokus = tunggu focus_grace
         let eff = gpid != 0 && (focused || (mode_on && unf < cfg.focus_grace));
@@ -1014,8 +1067,14 @@ fn run_loop() {
             gpu_prev.clear();
         }
 
+        if !mode_on {
+            game_ticks = 0;
+        }
         if mode_on {
-            eng.reassert();
+            game_ticks += 1;
+            if game_ticks % 2 == 0 {
+                eng.reassert();
+            }
             if tick % 5 == 0 && focused && cfg.game_nice != 0 {
                 nice_game(gpid, cfg.game_nice);
             }
@@ -1046,7 +1105,14 @@ fn run_loop() {
             bgc = -cfg.bg_hold;
         }
 
-        nap(3);
+        if cfg.irq_pin && repin_at.elapsed() >= Duration::from_secs(5) {
+            repin_at = Instant::now();
+            if let Some(p) = &pins {
+                repin(p, &mut repin_fix);
+            }
+        }
+
+        nap(step);
     }
 }
 
@@ -1081,9 +1147,9 @@ fn main() {
     let cfg = Config::load();
     apply_boot_tweaks(&cfg);
     appops_restore();
-    setup_irq(&moddir, &cfg);
+    let pins = setup_irq(&moddir, &cfg);
     log(&format!(
-        "daemon aktif v6.6-rs pkgs={} cpuset={} gov={} ddr={}-{} gpu={}",
+        "daemon aktif v6.7-rs pkgs={} cpuset={} gov={} ddr={}-{} gpu={}",
         cfg.pkgs.join(","),
         cfg.game_cpus,
         cfg.cpu_gov_game,
@@ -1091,7 +1157,7 @@ fn main() {
         cfg.ddr_game_max,
         cfg.gpu_game_min
     ));
-    run_loop();
+    run_loop(pins);
 }
 
 // ---------------------------------------------------------------- tes (host, fake root)
@@ -1172,6 +1238,34 @@ mod tests {
     }
 
     #[test]
+    fn top_app_detect() {
+        root();
+        put("/proc/5100/cmdline", "com.tencent.igfit\0");
+        put("/proc/5101/cmdline", "com.android.systemui\0");
+        put("/dev/cpuset/top-app/cgroup.procs", "5101\n5100\n");
+        let pk = vec!["com.tencent.igfit".to_string()];
+        assert_eq!(top_app_game(&pk), Some(5100));
+        put("/dev/cpuset/top-app/cgroup.procs", "5101\n");
+        assert_eq!(top_app_game(&pk), Some(0));
+        fs::remove_file(rp("/dev/cpuset/top-app/cgroup.procs")).unwrap();
+        assert_eq!(top_app_game(&pk), None);
+    }
+
+    #[test]
+    fn config_cache_reload() {
+        root();
+        put("/data/local/tmp/irqtune.conf", "DDR_GAME_MIN=1333\n");
+        let mut c = ConfigCache::new();
+        assert_eq!(c.get().ddr_game_min, "1333");
+        put("/data/local/tmp/irqtune.conf", "DDR_GAME_MIN=1024\n");
+        let f = fs::File::options().write(true).open(rp(OVR_PATH)).unwrap();
+        f.set_modified(SystemTime::now() + Duration::from_secs(5)).unwrap();
+        assert_eq!(c.get().ddr_game_min, "1024");
+        fs::remove_file(rp(OVR_PATH)).unwrap();
+        assert_eq!(c.get().ddr_game_min, "1600");
+    }
+
+    #[test]
     fn bg_rules() {
         let g = vec!["com.tencent.igfit".to_string()];
         let tp: HashSet<String> = ["com.foo.bar".to_string(), "com.termux".to_string()].into();
@@ -1204,6 +1298,7 @@ mod tests {
         put(MTX_MIN, "76800000\n");
         put(&format!("{}/governor", GPU_DIR), "simple_ondemand\n");
         put(&format!("{}/min_freq", GPU_DIR), "384000000\n");
+        put(&format!("{}/max_freq", GPU_DIR), "650000000\n");
         put(MALI_PP, "demand [coarse_demand] always_on\n");
         put(VM_SWAP, "40\n");
         put("/proc/touchpanel/game_switch_enable", "enable: 0\n");
@@ -1222,6 +1317,7 @@ mod tests {
         assert_eq!(get("/sys/devices/system/cpu/cpufreq/policy6/scaling_governor"), "performance");
         assert_eq!(get(DDR_MIN), "1600");
         assert_eq!(get(&format!("{}/min_freq", GPU_DIR)), "900000000");
+        assert_eq!(get(&format!("{}/max_freq", GPU_DIR)), "900000000");
         assert_eq!(get("/proc/touchpanel/game_switch_enable"), "1");
         assert_eq!(get("/sys/block/sda/queue/scheduler"), "none");
         assert!(Path::new(&rp(STATE_PATH)).exists());
@@ -1239,6 +1335,8 @@ mod tests {
         assert_eq!(get(DDR_FORCE), "0");
         assert_eq!(get(DDR_MIN), "256");
         assert_eq!(get(&format!("{}/governor", GPU_DIR)), "simple_ondemand");
+        assert_eq!(get(&format!("{}/max_freq", GPU_DIR)), "650000000");
+        assert_eq!(get(&format!("{}/min_freq", GPU_DIR)), "384000000");
         assert_eq!(get(MALI_PP), "coarse_demand");
         assert_eq!(get("/sys/block/sda/queue/scheduler"), "mq-deadline");
         assert_eq!(get("/proc/touchpanel/game_switch_enable"), "0");
