@@ -1,0 +1,47 @@
+name: Build IRQTune Rust (ARM64 bionic)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          targets: aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --release
+
+      - name: Find NDK clang
+        run: |
+          NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-$ANDROID_NDK_ROOT}}"
+          echo "NDK=$NDK"
+          CLANG="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang"
+          ls -l "$CLANG"
+          echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$CLANG" >> "$GITHUB_ENV"
+
+      - name: Build bionic ARM64 release
+        run: cargo build --release --target aarch64-linux-android
+
+      - name: Verify binary
+        run: |
+          BIN=target/aarch64-linux-android/release/irqtune
+          file "$BIN"
+          file "$BIN" | grep -q "ARM aarch64"
+          file "$BIN" | grep -q "/system/bin/linker64"
+          ls -l "$BIN"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: irqtune-arm64-bionic
+          path: target/aarch64-linux-android/release/irqtune
+          if-no-files-found: error
